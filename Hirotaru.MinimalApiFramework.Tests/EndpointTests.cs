@@ -1,5 +1,6 @@
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -105,6 +106,82 @@ public class EndpointTests
         Assert.Contains($"{typeof(LegacyEndpoint)} sets GroupName to \"Weather\"", error);
     }
 
+    [Fact]
+    public async Task Debug_level_logs_one_message_with_every_group_endpoint_and_final_route()
+    {
+        var (_, logs) = await Start(LogLevel.Debug, s => s
+            .AddSingleton<IEndpoint, HealthEndpoint>()
+            .AddSingleton<IEndpoint, StatusEndpoint>()
+            .AddSingleton<IEndpoint>(new MultiRouteEndpoint())
+            .AddSingleton<IEndpoint>(new NoRoutesEndpoint())
+            .AddSingleton<IEndpointGroup, WeatherGroup>()
+            .AddSingleton<IEndpointGroup, AdminGroup>()
+            .AddSingleton<IEndpointGroup>(new EmptyGroup()));
+
+        const string ns = "Hirotaru.MinimalApiFramework.Tests.";
+        var message = Assert.Single(logs, l => l.Level == LogLevel.Debug).Message;
+        Assert.Equal(
+            [
+                "Endpoint map:",
+                $"[endpoint] {ns}HealthEndpoint  GET /health",
+                $"[endpoint] {ns}MultiRouteEndpoint  GET /items/{{id:int}}",
+                $"[endpoint] {ns}MultiRouteEndpoint  PUT,PATCH /items/{{id:int}}",
+                $"[endpoint] {ns}MultiRouteEndpoint  ANY /items/any",
+                $"[endpoint] {ns}NoRoutesEndpoint  (no routes)",
+                $"[group] {ns}WeatherGroup  /api/weather",
+                $"  [group] {ns}AdminGroup  /admin",
+                $"    [endpoint] {ns}StatusEndpoint  GET /api/weather/admin/status",
+                $"[group] {ns}EmptyGroup  (empty, not mapped)",
+            ],
+            message.Split(Environment.NewLine));
+    }
+
+    [Fact]
+    public async Task Debug_level_does_not_change_routes_or_their_metadata()
+    {
+        static void Configure(IServiceCollection s) => s
+            .AddSingleton<IEndpoint, HealthEndpoint>()
+            .AddSingleton<IEndpoint>(new MultiRouteEndpoint())
+            .AddSingleton<IEndpoint, StatusEndpoint>()
+            .AddSingleton<IEndpoint, WeatherEndpoint>()
+            .AddSingleton<IEndpointGroup, WeatherGroup>()
+            .AddSingleton<IEndpointGroup, AdminGroup>();
+
+        var (plain, plainLogs) = await Start(LogLevel.Information, Configure);
+        var (debug, _) = await Start(LogLevel.Debug, Configure);
+
+        Assert.DoesNotContain(plainLogs, l => l.Level == LogLevel.Debug);
+        Assert.Equal(plain.Select(Describe).Order(), debug.Select(Describe).Order());
+
+        static string Describe(RouteEndpoint r) => string.Join(" | ", r.Metadata
+            .Where(m => m.GetType().Assembly != typeof(IEndpoint).Assembly)
+            .Select(m => $"{m.GetType()} {(m as IAuthorizeData)?.Policy}")
+            .Prepend($"{r.DisplayName} {r.RoutePattern.RawText} {r.Order}"));
+    }
+
+    private static async Task<(RouteEndpoint[] Routes, List<(LogLevel Level, string Message)> Logs)> Start(
+        LogLevel level, Action<IServiceCollection> configure)
+    {
+        var logs = new ListLoggerProvider();
+        var builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        builder.Logging.ClearProviders().AddProvider(logs).SetMinimumLevel(level)
+            .AddFilter("Hirotaru.MinimalApiFramework", level);
+        builder.Services.AddAuthentication();
+        builder.Services.AddAuthorizationBuilder()
+            .AddPolicy("reader", p => p.RequireAuthenticatedUser())
+            .AddPolicy("admin", p => p.RequireAuthenticatedUser());
+        configure(builder.Services);
+        await using var app = builder.Build();
+        app.MapAllEndpoints();
+        await app.StartAsync();
+
+        var routes = app.Services.GetRequiredService<EndpointDataSource>()
+            .Endpoints.OfType<RouteEndpoint>().ToArray();
+        await app.StopAsync();
+        return (routes, logs.Entries);
+    }
+
     private static (RouteEndpoint[] Routes, List<(LogLevel Level, string Message)> Logs) Map(
         Action<IServiceCollection> configure)
     {
@@ -163,7 +240,7 @@ internal sealed class ResetEndpoint : IEndpoint<AdminGroup>
     public void Map(IEndpointRouteBuilder app) => app.MapPost("/reset", () => "OK");
 }
 
-// Invalid definitions are structs so that assembly scanning, which only finds classes, skips them.
+// Definitions below are structs so that assembly scanning, which only finds classes, skips them.
 internal struct CycleA : IEndpointGroup<CycleB>
 {
     public IEndpointRouteBuilder MapGroup(IEndpointRouteBuilder app) => app;
@@ -178,6 +255,26 @@ internal struct LegacyEndpoint : IEndpoint
 {
     public string GroupName => "Weather";
     public void Map(IEndpointRouteBuilder app) => app.MapGet("/legacy", () => "OK");
+}
+
+internal struct MultiRouteEndpoint : IEndpoint
+{
+    public void Map(IEndpointRouteBuilder app)
+    {
+        app.MapGet("/items/{id:int}", (int id) => id);
+        app.MapMethods("/items/{id:int}", ["PUT", "PATCH"], (int id) => id);
+        app.Map("/items/any", () => "OK");
+    }
+}
+
+internal struct NoRoutesEndpoint : IEndpoint
+{
+    public void Map(IEndpointRouteBuilder app) { }
+}
+
+internal struct EmptyGroup : IEndpointGroup
+{
+    public IEndpointRouteBuilder MapGroup(IEndpointRouteBuilder app) => app;
 }
 
 internal sealed class ListLoggerProvider : ILoggerProvider, ILogger

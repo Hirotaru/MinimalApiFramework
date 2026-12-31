@@ -70,6 +70,35 @@ group refers to a group that is not registered, if a group is registered twice,
 or if groups are nested in a cycle. It logs how many endpoints were mapped, and
 warns when there are none or when a group is empty.
 
+## See what was mapped
+
+Set the log level to `Debug` to log every group and endpoint found, with the
+final routes, as a single message once the app has started:
+
+```json
+{
+  "Logging": {
+    "LogLevel": {
+      "Hirotaru.MinimalApiFramework": "Debug"
+    }
+  }
+}
+```
+
+```text
+Endpoint map:
+[endpoint] MyApp.HealthEndpoint  GET /health
+[group] MyApp.ApiV1Group  /api/v1
+  [group] MyApp.OrdersGroup  /orders
+    [endpoint] MyApp.ListOrders  GET /api/v1/orders/
+    [endpoint] MyApp.CreateOrder  POST /api/v1/orders/
+[group] MyApp.ReportsGroup  /reports  (empty, not mapped)
+```
+
+Groups show their own prefix, and endpoints show the complete route.
+At this level each endpoint's `Map` receives a route group, including at the
+root, so do not cast its argument to `WebApplication`.
+
 ## Discovery and lifetimes
 
 Scanning finds public and non-public definitions in the marker's assembly. To

@@ -29,10 +29,15 @@ public static class EndpointExtensions
         // Groups are created on first use, so each one is mapped once and unused ones not at all.
         var builders = new Dictionary<Type, IEndpointRouteBuilder>();
 
+        var map = logger.IsEnabled(LogLevel.Debug) ? new EndpointMap(groups.Values) : null;
+
         foreach (var endpoint in endpoints)
         {
-            endpoint.Map(GetBuilder(endpoint.GroupType));
+            var builder = GetBuilder(endpoint.GroupType);
+            endpoint.Map(map?.Track(endpoint, builder) ?? builder);
         }
+
+        map?.LogWhenStarted(sp, logger);
 
         if (endpoints.Count == 0)
         {
