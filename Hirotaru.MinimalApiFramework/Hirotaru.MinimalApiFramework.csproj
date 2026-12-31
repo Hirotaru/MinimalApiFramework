@@ -23,7 +23,9 @@
     </ItemGroup>
 
     <ItemGroup>
-      <PackageReference Include="Scrutor" Version="7.0.0" />
+        <PackageReference Include="Scrutor" Version="7.0.0" />
+        <!-- Scrutor pulls in System.Text.Json 10.0.0 through DependencyModel on net9.0. -->
+        <PackageReference Include="System.Text.Json" Version="10.0.16" Condition="'$(TargetFramework)' == 'net9.0'" />
     </ItemGroup>
 
 </Project>

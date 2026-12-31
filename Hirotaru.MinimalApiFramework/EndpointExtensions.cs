@@ -1,6 +1,7 @@
 ﻿using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 
 namespace Hirotaru.MinimalApiFramework;
 
@@ -51,23 +52,34 @@ public static class EndpointExtensions
     }
 
     /// <summary>
-    /// Scans the assembly containing <typeparamref name="TMarker"/> for implementations of
+    /// Scans the assembly containing <typeparamref name="TMarker"/> for public implementations of
     /// <see cref="IEndpoint"/> and <see cref="IEndpointGroup"/> and registers them as singletons.
     /// </summary>
     public static IServiceCollection AddEndpointsFromAssemblyContaining<TMarker>(
         this IServiceCollection services)
+        => services.AddEndpointsFromAssemblyContaining<TMarker>(includeNonPublic: false);
+
+    /// <summary>
+    /// Registers endpoint and group definitions as singletons, optionally including non-public types.
+    /// Inject scoped dependencies into request handlers, not definition constructors.
+    /// </summary>
+    public static IServiceCollection AddEndpointsFromAssemblyContaining<TMarker>(
+        this IServiceCollection services, bool includeNonPublic)
     {
         ArgumentNullException.ThrowIfNull(services);
 
-        services.Scan(scan => scan
+        var definitions = new ServiceCollection();
+        definitions.Scan(scan => scan
             .FromAssemblyOf<TMarker>()
-            .AddClasses(c => c.AssignableTo<IEndpoint>())
-                .AsImplementedInterfaces()
+            .AddClasses(c => c.AssignableTo<IEndpoint>(), publicOnly: !includeNonPublic)
+                .As<IEndpoint>()
                 .WithSingletonLifetime()
-            .AddClasses(c => c.AssignableTo<IEndpointGroup>())
-                .AsImplementedInterfaces()
+            .AddClasses(c => c.AssignableTo<IEndpointGroup>(), publicOnly: !includeNonPublic)
+                .As<IEndpointGroup>()
                 .WithSingletonLifetime());
 
+        // Multiple markers may point to the same assembly. Keep each implementation once.
+        services.TryAddEnumerable(definitions);
         return services;
     }
     
