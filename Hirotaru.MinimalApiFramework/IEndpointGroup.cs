@@ -1,16 +1,31 @@
-﻿using Microsoft.AspNetCore.Routing;
+using Microsoft.AspNetCore.Routing;
 
 namespace Hirotaru.MinimalApiFramework;
 
+/// <summary>
+/// A top-level endpoint group. Implement <see cref="IEndpointGroup{TParent}"/> to nest it in another group.
+/// </summary>
 public interface IEndpointGroup
 {
     /// <summary>
-    /// Logical name of the group. Used for matching endpoints to groups.
+    /// Type of the parent group, or null for a top-level group.
+    /// Set by implementing <see cref="IEndpointGroup{TParent}"/>.
     /// </summary>
-    string Name { get; }
+    Type? ParentType => null;
 
     /// <summary>
-    /// Maps the given endpoints as part of this group.
+    /// Creates this group on <paramref name="app"/>, which is the parent group's builder for nested groups.
+    /// Endpoints and child groups are mapped onto the returned builder.
+    /// Only called for groups that contain endpoints, directly or through child groups.
     /// </summary>
-    void MapGroup(IEndpointRouteBuilder app, IEnumerable<IEndpoint> endpoints);
+    IEndpointRouteBuilder MapGroup(IEndpointRouteBuilder app);
+}
+
+/// <summary>
+/// An endpoint group nested inside <typeparamref name="TParent"/>, inheriting its prefix and conventions.
+/// </summary>
+public interface IEndpointGroup<TParent> : IEndpointGroup
+    where TParent : IEndpointGroup
+{
+    Type? IEndpointGroup.ParentType => typeof(TParent);
 }

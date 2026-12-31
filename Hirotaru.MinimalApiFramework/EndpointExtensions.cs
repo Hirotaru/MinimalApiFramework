@@ -1,70 +1,85 @@
-﻿using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace Hirotaru.MinimalApiFramework;
 
 public static class EndpointExtensions
 {
     /// <summary>
-    /// Maps all registered <see cref="IEndpoint"/> instances using their associated <see cref="IEndpointGroup"/>s.
+    /// Maps all registered <see cref="IEndpoint"/> instances inside their groups, or at the root if they have none.
     /// </summary>
+    /// <exception cref="InvalidOperationException">The registered endpoints and groups are inconsistent.</exception>
     public static IEndpointRouteBuilder MapAllEndpoints(this IEndpointRouteBuilder app)
     {
         ArgumentNullException.ThrowIfNull(app);
 
         var sp = app.ServiceProvider;
-
-        var endpointGroups = sp.GetServices<IEndpointGroup>()
-            .OrderBy(g => g.Name)
-            .ToList();
+        var logger = sp.GetService<ILoggerFactory>()?.CreateLogger("Hirotaru.MinimalApiFramework")
+            ?? NullLogger.Instance;
 
         var endpoints = sp.GetServices<IEndpoint>().ToList();
+        var groups = IndexGroups(sp.GetServices<IEndpointGroup>());
 
-        ValidateGroups(endpointGroups, endpoints);
+        Validate(endpoints, groups);
 
-        // Group endpoints by GroupName for efficient lookup
-        var endpointsByGroup = endpoints
-            .Where(e => e.GroupName is not null)
-            .GroupBy(e => e.GroupName!)
-            .ToDictionary(g => g.Key, g => (IReadOnlyList<IEndpoint>)g.ToList());
+        // Groups are created on first use, so each one is mapped once and unused ones not at all.
+        var builders = new Dictionary<Type, IEndpointRouteBuilder>();
 
-        // Map grouped endpoints
-        foreach (var group in endpointGroups)
+        foreach (var endpoint in endpoints)
         {
-            if (!endpointsByGroup.TryGetValue(group.Name, out var endpointsInGroup) ||
-                endpointsInGroup.Count == 0)
-            {
-                continue;
-            }
-
-            group.MapGroup(app, endpointsInGroup);
+            endpoint.Map(GetBuilder(endpoint.GroupType));
         }
 
-        // Map ungrouped endpoints at root
-        foreach (var endpoint in endpoints.Where(e => e.GroupName is null))
+        if (endpoints.Count == 0)
         {
-            endpoint.Map(app);
+            logger.LogWarning(
+                "No endpoints were mapped. Is a call to {Method} missing?",
+                nameof(AddEndpointsFromAssemblyContaining));
+        }
+        else
+        {
+            logger.LogInformation(
+                "Mapped {EndpointCount} endpoint(s) in {GroupCount} group(s)", endpoints.Count, builders.Count);
+        }
+
+        foreach (var unused in groups.Keys.Where(type => !builders.ContainsKey(type)))
+        {
+            logger.LogWarning("Endpoint group {Group} has no endpoints and was not mapped", unused);
         }
 
         return app;
+
+        IEndpointRouteBuilder GetBuilder(Type? groupType)
+        {
+            if (groupType is null)
+            {
+                return app;
+            }
+
+            if (!builders.TryGetValue(groupType, out var builder))
+            {
+                var group = groups[groupType];
+                builder = group.MapGroup(GetBuilder(group.ParentType));
+                builders.Add(groupType, builder);
+            }
+
+            return builder;
+        }
     }
 
     /// <summary>
-    /// Scans the assembly containing <typeparamref name="TMarker"/> for public implementations of
+    /// Scans the assembly containing <typeparamref name="TMarker"/> for implementations of
     /// <see cref="IEndpoint"/> and <see cref="IEndpointGroup"/> and registers them as singletons.
-    /// </summary>
-    public static IServiceCollection AddEndpointsFromAssemblyContaining<TMarker>(
-        this IServiceCollection services)
-        => services.AddEndpointsFromAssemblyContaining<TMarker>(includeNonPublic: false);
-
-    /// <summary>
-    /// Registers endpoint and group definitions as singletons, optionally including non-public types.
     /// Inject scoped dependencies into request handlers, not definition constructors.
     /// </summary>
+    /// <param name="services">The service collection to add to.</param>
+    /// <param name="includeNonPublic">Whether to include non-public types. Defaults to true.</param>
     public static IServiceCollection AddEndpointsFromAssemblyContaining<TMarker>(
-        this IServiceCollection services, bool includeNonPublic)
+        this IServiceCollection services, bool includeNonPublic = true)
     {
         ArgumentNullException.ThrowIfNull(services);
 
@@ -82,34 +97,82 @@ public static class EndpointExtensions
         services.TryAddEnumerable(definitions);
         return services;
     }
-    
-    private static void ValidateGroups(
-        IReadOnlyCollection<IEndpointGroup> endpointGroups,
-        IReadOnlyCollection<IEndpoint> endpoints)
+
+    private static Dictionary<Type, IEndpointGroup> IndexGroups(IEnumerable<IEndpointGroup> groups)
     {
-        var duplicateGroupNames = endpointGroups
-            .GroupBy(g => g.Name)
-            .Where(g => g.Count() > 1)
-            .Select(g => g.Key)
-            .ToList();
+        var index = new Dictionary<Type, IEndpointGroup>();
 
-        if (duplicateGroupNames.Count != 0)
+        foreach (var group in groups)
         {
-            throw new InvalidOperationException(
-                $"Duplicate endpoint group names detected: {string.Join(", ", duplicateGroupNames)}");
+            if (!index.TryAdd(group.GetType(), group))
+            {
+                throw new InvalidOperationException(
+                    $"Endpoint group {group.GetType()} is registered more than once.");
+            }
         }
 
-        var knownGroupNames = new HashSet<string>(endpointGroups.Select(g => g.Name));
-        var missingGroupReferences = endpoints
-            .Where(e => e.GroupName is not null && !knownGroupNames.Contains(e.GroupName))
-            .Select(e => e.GroupName)
-            .Distinct()
-            .ToList();
+        return index;
+    }
 
-        if (missingGroupReferences.Count != 0)
+    private static void Validate(List<IEndpoint> endpoints, Dictionary<Type, IEndpointGroup> groups)
+    {
+        var errors = new List<string>();
+
+        foreach (var endpoint in endpoints)
         {
-            throw new InvalidOperationException(
-                $"Endpoints refer to missing groups: {string.Join(", ", missingGroupReferences)}");
+            if (endpoint.GroupType is { } groupType)
+            {
+                if (!groups.ContainsKey(groupType))
+                {
+                    errors.Add($"Endpoint {endpoint.GetType()} refers to group {groupType}, which is not registered.");
+                }
+
+                continue;
+            }
+
+#pragma warning disable CS0618 // Reading the 1.x property is how leftovers are detected.
+            if (endpoint.GroupName is { } groupName)
+#pragma warning restore CS0618
+            {
+                errors.Add($"Endpoint {endpoint.GetType()} sets GroupName to \"{groupName}\", which is no longer " +
+                    "supported. Implement IEndpoint<TGroup> instead.");
+            }
         }
+
+        foreach (var (type, group) in groups)
+        {
+            if (group.ParentType is { } parentType && !groups.ContainsKey(parentType))
+            {
+                errors.Add($"Endpoint group {type} refers to parent group {parentType}, which is not registered.");
+            }
+
+            if (IsInCycle(type, groups))
+            {
+                errors.Add($"Endpoint group {type} is nested inside itself.");
+            }
+        }
+
+        if (errors.Count != 0)
+        {
+            throw new InvalidOperationException(string.Join(Environment.NewLine, errors));
+        }
+    }
+
+    private static bool IsInCycle(Type start, Dictionary<Type, IEndpointGroup> groups)
+    {
+        var visited = new HashSet<Type>();
+        var current = groups[start].ParentType;
+
+        while (current is not null && visited.Add(current))
+        {
+            if (current == start)
+            {
+                return true;
+            }
+
+            current = groups.GetValueOrDefault(current)?.ParentType;
+        }
+
+        return false;
     }
 }
