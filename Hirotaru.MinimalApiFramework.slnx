@@ -1,3 +1,4 @@
 <Solution>
   <Project Path="Hirotaru.MinimalApiFramework/Hirotaru.MinimalApiFramework.csproj" />
+  <Project Path="Hirotaru.MinimalApiFramework.Tests/Hirotaru.MinimalApiFramework.Tests.csproj" />
 </Solution>

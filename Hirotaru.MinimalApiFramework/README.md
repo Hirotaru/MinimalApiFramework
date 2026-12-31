@@ -1,91 +1,72 @@
-# Andrey.MinimalApi
+# Hirotaru.MinimalApiFramework
 
-A lightweight helper framework for organizing and discovering Minimal API endpoints in ASP.NET Core applications.  
-It provides automatic endpoint registration, endpoint grouping, and assembly scanning using Scrutor.
+Discover and group ASP.NET Core Minimal API endpoints on .NET 9 and .NET 10.
 
-## Features
-
-- Convention-based endpoint discovery via `IEndpoint` and `IEndpointGroup`
-- Automatic registration with `AddEndpointsFromAssemblyContaining<T>()`
-- Group-based routing, including optional per-group route prefixes
-- Clean separation of concerns between endpoint definition and mapping
-- Works seamlessly with ASP.NET Core's `IEndpointRouteBuilder`
-
-## Installation
-
-Install via NuGet:
-
-```bash
-dotnet add package Andrey.MinimalApi
-````
-
-## Defining Endpoints
-
-Create endpoint classes that implement `IEndpoint`:
-
-```csharp
-using Microsoft.AspNetCore.Routing;
-
-public sealed class GetWeatherEndpoint : IEndpoint
-{
-    public string? GroupName => "Weather";
-
-    public void Map(IEndpointRouteBuilder app)
-    {
-        app.MapGet("/weather", () =>
-        {
-            return Results.Ok(new { Temperature = 21, Condition = "Sunny" });
-        });
-    }
-}
+```sh
+dotnet add package Hirotaru.MinimalApiFramework
 ```
 
-## Defining Groups
+## Map a group and an endpoint
 
-Groups allow related endpoints to share a route prefix, authorization, or other metadata.
+In an ASP.NET Core web project, put the following in `Program.cs`. The group
+prefix and endpoint path combine to expose `GET /api/weather/today`.
 
 ```csharp
-using Microsoft.AspNetCore.Builder;
-using Microsoft.AspNetCore.Routing;
+using Hirotaru.MinimalApiFramework;
+
+var builder = WebApplication.CreateBuilder(args);
+builder.Services.AddEndpointsFromAssemblyContaining<WeatherGroup>();
+
+var app = builder.Build();
+app.MapAllEndpoints();
+app.Run();
 
 public sealed class WeatherGroup : BaseEndpointGroup
 {
-    public override string Name => "Weather";
-
-    public override string? RoutePrefix => "api/weather";
+    public const string GroupName = "Weather";
+    public override string Name => GroupName;
+    public override string RoutePrefix => "/api/weather";
 
     protected override RouteGroupBuilder ConfigureGroup(RouteGroupBuilder group)
+        => group.WithTags(GroupName);
+}
+
+public sealed class GetWeatherEndpoint : IEndpoint
+{
+    public string GroupName => WeatherGroup.GroupName;
+
+    public void Map(IEndpointRouteBuilder app)
     {
-        return group.RequireAuthorization();
+        app.MapGet("/today", () => Results.Ok(new { Temperature = 21 }));
     }
 }
 ```
 
-## Registering Endpoints
+Set an endpoint's `GroupName` to `null` to map it at the root. Group names are
+case-sensitive. Duplicate names and references to missing groups cause
+`MapAllEndpoints()` to throw during startup. Call it once after building the app.
 
-In `Program.cs`:
+## Discovery and lifetimes
+
+Scanning finds public definitions by default. To include non-public types
+in the marker's assembly, use the following overload before building the app.
 
 ```csharp
-using Andrey.MinimalApi;
-
-var builder = WebApplication.CreateBuilder(args);
-
-builder.Services.AddEndpointsFromAssemblyContaining<Program>();
-
-var app = builder.Build();
-
-app.MapAllEndpoints();
-
-app.Run();
+builder.Services.AddEndpointsFromAssemblyContaining<WeatherGroup>(includeNonPublic: true);
 ```
 
-All endpoints and endpoint groups in the assembly will automatically be discovered and mapped.
+This includes non-public groups and endpoints throughout the assembly.
+Type visibility does not restrict HTTP access. Apply authorization policies
+to routes or groups as appropriate.
 
-## Requirements
+Repeated scans keep one registration per framework contract and implementation.
+Only `IEndpoint` and `IEndpointGroup` are registered. If you previously relied
+on other interfaces being registered by the scan, register those explicitly.
 
-* .NET 8+
-* ASP.NET Core Minimal APIs
+Endpoint and group definitions are singletons used at startup. Keep them
+stateless and inject scoped dependencies such as a DbContext into the request
+handler. For example, with a registered `IWeatherService`:
 
-## License
-
-This project is licensed under the MIT License.
+```csharp
+app.MapGet("/today", (IWeatherService weather) => weather.GetToday());
+```
