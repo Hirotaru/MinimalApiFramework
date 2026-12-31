@@ -1,48 +1,27 @@
-﻿using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Routing;
 
 namespace Hirotaru.MinimalApiFramework;
 
+/// <summary>
+/// Base class for endpoint groups. Also implement <see cref="IEndpointGroup{TParent}"/> to nest the group.
+/// </summary>
 public abstract class BaseEndpointGroup : IEndpointGroup
 {
     /// <summary>
-    /// Logical name of the group. This must be unique across all groups.
+    /// Route prefix for this group, relative to its parent. Return null or empty for no prefix.
     /// </summary>
-    public abstract string Name { get; }
+    public abstract string? RoutePrefix { get; }
 
-    /// <summary>
-    /// Base route pattern for this group (relative).
-    /// Defaults to "api", override to change or return null/empty for no prefix.
-    /// </summary>
-    public virtual string? RoutePrefix => "api";
-
-    public void MapGroup(IEndpointRouteBuilder app, IEnumerable<IEndpoint> endpoints)
+    public IEndpointRouteBuilder MapGroup(IEndpointRouteBuilder app)
     {
         ArgumentNullException.ThrowIfNull(app);
-        ArgumentNullException.ThrowIfNull(endpoints);
 
-        RouteGroupBuilder group;
-
-        if (string.IsNullOrEmpty(RoutePrefix))
-        {
-            group = app.MapGroup(string.Empty);
-        }
-        else
-        {
-            group = app.MapGroup(RoutePrefix);
-        }
-
-        // Allow derived classes to configure policies, filters, etc.
-        group = ConfigureGroup(group) ?? group;
-
-        foreach (var endpoint in endpoints)
-        {
-            endpoint.Map(group);
-        }
+        return ConfigureGroup(app.MapGroup(RoutePrefix ?? string.Empty));
     }
 
     /// <summary>
-    /// Allows derived groups to customize filters, metadata, policies, etc.
+    /// Override to customize filters, metadata, policies, etc. Does nothing by default.
     /// </summary>
-    protected abstract RouteGroupBuilder ConfigureGroup(RouteGroupBuilder group);
+    protected virtual RouteGroupBuilder ConfigureGroup(RouteGroupBuilder group) => group;
 }

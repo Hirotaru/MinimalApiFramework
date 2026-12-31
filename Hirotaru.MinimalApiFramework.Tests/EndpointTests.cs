@@ -2,6 +2,7 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Xunit;
 
 namespace Hirotaru.MinimalApiFramework.Tests;
@@ -12,8 +13,8 @@ public class EndpointTests
     public void Repeated_scans_register_only_framework_contracts_once()
     {
         var services = new ServiceCollection()
-            .AddEndpointsFromAssemblyContaining<WeatherEndpoint>()
-            .AddEndpointsFromAssemblyContaining<WeatherGroup>();
+            .AddEndpointsFromAssemblyContaining<WeatherEndpoint>(includeNonPublic: false)
+            .AddEndpointsFromAssemblyContaining<WeatherGroup>(includeNonPublic: false);
 
         using var provider = services.BuildServiceProvider();
         var endpoint = Assert.Single(provider.GetServices<IEndpoint>());
@@ -24,79 +25,171 @@ public class EndpointTests
     }
 
     [Fact]
-    public async Task Opt_in_scan_maps_grouped_and_root_routes_with_separate_metadata()
+    public void Default_scan_maps_public_and_internal_endpoints_in_root_groups_and_nested_groups()
     {
-        var builder = WebApplication.CreateBuilder();
-        builder.Services.AddEndpointsFromAssemblyContaining<WeatherEndpoint>()
-            .AddEndpointsFromAssemblyContaining<WeatherEndpoint>(includeNonPublic: true);
-        await using var app = builder.Build();
+        var (routes, logs) = Map(s => s.AddEndpointsFromAssemblyContaining<WeatherEndpoint>());
 
-        var routes = app.MapAllEndpoints().DataSources
+        Assert.Equal(
+            ["/api/weather/admin/reset", "/api/weather/admin/status", "/api/weather/today", "/health"],
+            routes.Select(r => r.RoutePattern.RawText).Order(StringComparer.Ordinal));
+
+        Assert.Equal(["reader"], Policies(routes, "/api/weather/today"));
+        Assert.Equal(["reader", "admin"], Policies(routes, "/api/weather/admin/status"));
+        Assert.Empty(Policies(routes, "/health"));
+        Assert.Equal([(LogLevel.Information, "Mapped 4 endpoint(s) in 2 group(s)")], logs);
+    }
+
+    [Fact]
+    public void Mapping_nothing_logs_a_warning()
+    {
+        var (routes, logs) = Map(_ => { });
+
+        Assert.Empty(routes);
+        var (level, message) = Assert.Single(logs);
+        Assert.Equal(LogLevel.Warning, level);
+        Assert.Contains("No endpoints were mapped", message);
+    }
+
+    [Fact]
+    public void Group_without_endpoints_logs_a_warning()
+    {
+        var (_, logs) = Map(s => s
+            .AddSingleton<IEndpoint, HealthEndpoint>()
+            .AddSingleton<IEndpointGroup, WeatherGroup>());
+
+        Assert.Contains(logs, l => l.Level == LogLevel.Warning && l.Message.Contains(nameof(WeatherGroup)));
+    }
+
+    [Fact]
+    public void Missing_group_error_names_the_endpoint_and_the_group()
+    {
+        var error = MapError(s => s.AddSingleton<IEndpoint, WeatherEndpoint>());
+
+        Assert.Contains($"{typeof(WeatherEndpoint)} refers to group {typeof(WeatherGroup)}", error);
+    }
+
+    [Fact]
+    public void Missing_parent_group_fails()
+    {
+        var error = MapError(s => s.AddSingleton<IEndpointGroup, AdminGroup>());
+
+        Assert.Contains($"{typeof(AdminGroup)} refers to parent group {typeof(WeatherGroup)}", error);
+    }
+
+    [Fact]
+    public void Duplicate_group_fails()
+    {
+        var error = MapError(s => s
+            .AddSingleton<IEndpointGroup, WeatherGroup>()
+            .AddSingleton<IEndpointGroup, WeatherGroup>());
+
+        Assert.Contains($"{typeof(WeatherGroup)} is registered more than once", error);
+    }
+
+    [Fact]
+    public void Cyclic_groups_fail()
+    {
+        var error = MapError(s => s
+            .AddSingleton<IEndpointGroup>(new CycleA())
+            .AddSingleton<IEndpointGroup>(new CycleB()));
+
+        Assert.Contains($"{typeof(CycleA)} is nested inside itself", error);
+        Assert.Contains($"{typeof(CycleB)} is nested inside itself", error);
+    }
+
+    [Fact]
+    public void Leftover_group_name_from_1x_fails_instead_of_mapping_at_the_root()
+    {
+        var error = MapError(s => s.AddSingleton<IEndpoint>(new LegacyEndpoint()));
+
+        Assert.Contains($"{typeof(LegacyEndpoint)} sets GroupName to \"Weather\"", error);
+    }
+
+    private static (RouteEndpoint[] Routes, List<(LogLevel Level, string Message)> Logs) Map(
+        Action<IServiceCollection> configure)
+    {
+        var logs = new ListLoggerProvider();
+        var builder = WebApplication.CreateBuilder();
+        builder.Logging.ClearProviders().AddProvider(logs);
+        configure(builder.Services);
+        using var app = (IDisposable)builder.Build();
+
+        var routes = ((WebApplication)app).MapAllEndpoints().DataSources
             .SelectMany(source => source.Endpoints).OfType<RouteEndpoint>().ToArray();
-
-        Assert.Equal(3, routes.Length);
-        var weather = Assert.Single(routes, r => r.RoutePattern.RawText == "/api/weather/today");
-        Assert.Equal("reader", weather.Metadata.GetMetadata<IAuthorizeData>()?.Policy);
-        var root = Assert.Single(routes, r => r.RoutePattern.RawText == "/health");
-        Assert.Null(root.Metadata.GetMetadata<IAuthorizeData>());
-        Assert.Single(routes, r => r.RoutePattern.RawText == "/internal/status");
+        return (routes, logs.Entries);
     }
 
-    [Fact]
-    public async Task Missing_group_fails_at_startup()
-    {
-        var builder = WebApplication.CreateBuilder();
-        builder.Services.AddSingleton<IEndpoint, WeatherEndpoint>();
-        await using var app = builder.Build();
+    private static string MapError(Action<IServiceCollection> configure)
+        => Assert.Throws<InvalidOperationException>(() => Map(configure)).Message;
 
-        var error = Assert.Throws<InvalidOperationException>(() => app.MapAllEndpoints());
-        Assert.Contains("missing groups: Weather", error.Message);
-    }
-
-    [Fact]
-    public async Task Duplicate_group_names_fail_at_startup()
-    {
-        var builder = WebApplication.CreateBuilder();
-        builder.Services.AddSingleton<IEndpointGroup, WeatherGroup>();
-        builder.Services.AddSingleton<IEndpointGroup, WeatherGroup>();
-        await using var app = builder.Build();
-
-        var error = Assert.Throws<InvalidOperationException>(() => app.MapAllEndpoints());
-        Assert.Contains("Duplicate endpoint group names detected: Weather", error.Message);
-    }
+    private static IEnumerable<string?> Policies(RouteEndpoint[] routes, string pattern)
+        => Assert.Single(routes, r => r.RoutePattern.RawText == pattern)
+            .Metadata.GetOrderedMetadata<IAuthorizeData>().Select(a => a.Policy);
 }
 
 public interface IUnrelated { }
 
 public sealed class WeatherGroup : BaseEndpointGroup, IUnrelated
 {
-    public override string Name => "Weather";
     public override string RoutePrefix => "/api/weather";
     protected override RouteGroupBuilder ConfigureGroup(RouteGroupBuilder group)
         => group.RequireAuthorization("reader");
 }
 
-public sealed class WeatherEndpoint : IEndpoint, IUnrelated
+public sealed class WeatherEndpoint : IEndpoint<WeatherGroup>, IUnrelated
 {
-    public string GroupName => "Weather";
     public void Map(IEndpointRouteBuilder app) => app.MapGet("/today", () => "Sunny");
 }
 
 internal sealed class HealthEndpoint : IEndpoint
 {
-    public string? GroupName => null;
     public void Map(IEndpointRouteBuilder app) => app.MapGet("/health", () => "OK");
 }
 
-internal sealed class InternalGroup : BaseEndpointGroup
+internal sealed class AdminGroup : BaseEndpointGroup, IEndpointGroup<WeatherGroup>
 {
-    public override string Name => "Internal";
-    public override string RoutePrefix => "/internal";
-    protected override RouteGroupBuilder ConfigureGroup(RouteGroupBuilder group) => group;
+    public override string RoutePrefix => "/admin";
+    protected override RouteGroupBuilder ConfigureGroup(RouteGroupBuilder group)
+        => group.RequireAuthorization("admin");
 }
 
-internal sealed class StatusEndpoint : IEndpoint
+internal sealed class StatusEndpoint : IEndpoint<AdminGroup>
 {
-    public string GroupName => "Internal";
     public void Map(IEndpointRouteBuilder app) => app.MapGet("/status", () => "OK");
+}
+
+internal sealed class ResetEndpoint : IEndpoint<AdminGroup>
+{
+    public void Map(IEndpointRouteBuilder app) => app.MapPost("/reset", () => "OK");
+}
+
+// Invalid definitions are structs so that assembly scanning, which only finds classes, skips them.
+internal struct CycleA : IEndpointGroup<CycleB>
+{
+    public IEndpointRouteBuilder MapGroup(IEndpointRouteBuilder app) => app;
+}
+
+internal struct CycleB : IEndpointGroup<CycleA>
+{
+    public IEndpointRouteBuilder MapGroup(IEndpointRouteBuilder app) => app;
+}
+
+internal struct LegacyEndpoint : IEndpoint
+{
+    public string GroupName => "Weather";
+    public void Map(IEndpointRouteBuilder app) => app.MapGet("/legacy", () => "OK");
+}
+
+internal sealed class ListLoggerProvider : ILoggerProvider, ILogger
+{
+    public List<(LogLevel Level, string Message)> Entries { get; } = [];
+
+    public ILogger CreateLogger(string categoryName)
+        => categoryName == "Hirotaru.MinimalApiFramework" ? this : Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance;
+
+    public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+    public bool IsEnabled(LogLevel logLevel) => true;
+    public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+        Func<TState, Exception?, string> formatter) => Entries.Add((logLevel, formatter(state, exception)));
+    public void Dispose() { }
 }
